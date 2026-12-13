@@ -3666,7 +3666,7 @@ impl CacheControl {
 ///
 /// §5.2: "Cache directives are identified by a token, to be compared
 /// case-insensitively" — directive names are lowercased before
-/// dispatch. "[Directives] have an optional argument that can use both
+/// dispatch. "\[Directives\] have an optional argument that can use both
 /// token and quoted-string syntax. For the directives defined below that
 /// define arguments, recipients ought to accept both forms" — so the
 /// argument is read via the §5.6.4 quoted-string unwrap when it opens
@@ -3675,7 +3675,7 @@ impl CacheControl {
 ///
 /// Recognized directives populate the typed [`CacheControl`] fields;
 /// `delta-seconds` arguments are validated and §1.2.2-saturated via
-/// [`parse_delta_seconds`] (a non-numeric argument leaves the field
+/// `parse_delta_seconds` (a non-numeric argument leaves the field
 /// `None` — §4.2.1 stale-on-non-integer). The qualified `#field-name`
 /// forms of `no-cache` / `private` (§5.2.2.4 / §5.2.2.7) split their
 /// decoded quoted-string argument into lowercased field names. Unknown

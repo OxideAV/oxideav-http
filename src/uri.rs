@@ -3,9 +3,9 @@
 //!
 //! The driver owns its redirect semantics (RFC 9110 §15.4), and a
 //! `Location` field value is a `URI-reference` (§10.2.2) that "when it
-//! has the form of a relative reference ([URI], Section 4.2), the
+//! has the form of a relative reference (\[URI\], Section 4.2), the
 //! final value is computed by resolving it against the target URI
-//! ([URI], Section 5)". This module supplies exactly that machinery:
+//! (\[URI\], Section 5)". This module supplies exactly that machinery:
 //!
 //! * [`UriRef::parse`] — strict component split + character
 //!   validation per the RFC 3986 Appendix A collected ABNF. Used for
