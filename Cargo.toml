@@ -21,7 +21,7 @@ fuzz = []
 
 [dependencies]
 oxideav-core = "0.1"
-oxideav-source = "0.1"
+oxideav-source = ">=0.1.6, <0.3"
 # default-features = false drops ureq's transparent gzip layer (its
 # default feature set is ["rustls", "gzip"]). The driver requires the
 # wire bytes to BE the representation bytes — it sends
