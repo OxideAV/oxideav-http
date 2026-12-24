@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.11](https://github.com/OxideAV/oxideav-http/compare/v0.0.10...v0.0.11) - 2026-12-24
+
+### Other
+
+- Fetch over rsurl instead of ureq and rustls
+
 ## [0.0.10](https://github.com/OxideAV/oxideav-http/compare/v0.0.9...v0.0.10) - 2026-12-13
 
 ### Other
