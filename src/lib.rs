@@ -119,7 +119,6 @@ use oxideav_core::BytesSource;
 use oxideav_core::RuntimeContext;
 use oxideav_core::{Error, Result};
 use oxideav_source::SourceRegistry;
-use ureq::Agent;
 
 /// Install the `http` + `https` schemes into a full runtime context.
 ///
@@ -198,7 +197,7 @@ pub enum RedirectSchemePolicy {
 ///
 /// Build with [`HttpConfig::builder`]; finalised with
 /// [`HttpConfigBuilder::build`]. A default `HttpConfig` matches the
-/// library's pre-r77 behaviour: ureq defaults, no extra restrictions,
+/// library's pre-r77 behaviour: transport defaults, no extra restrictions,
 /// `Authorization` stripped on redirect.
 ///
 /// `HttpConfig` is a thin policy struct; it does *not* itself hold the
@@ -409,8 +408,8 @@ impl HttpConfigBuilder {
         self
     }
 
-    /// Override the `User-Agent` request header. ureq's own default
-    /// (`ureq/<version>`) is used when this is left unset.
+    /// Override the `User-Agent` request header. rsurl's own default
+    /// (`rsurl/<version>`) is used when this is left unset.
     pub fn user_agent(mut self, ua: impl Into<String>) -> Self {
         self.inner.user_agent = Some(ua.into());
         self
@@ -466,31 +465,28 @@ impl HttpConfigBuilder {
     }
 }
 
+/// Transport settings applied to every request a source sends.
+///
+/// The driver owns redirect semantics (RFC 9110 §15.4 / §10.2.2 /
+/// RFC 3986 §5): each request goes out with redirect following off, so
+/// every 3xx comes back unfollowed and the hop walk above can resolve the
+/// Location reference, classify the status and apply the configured
+/// policy. 4xx/5xx statuses are returned as responses too, which keeps
+/// the 416 (Range Not Satisfiable) Content-Range body for the RFC 9110
+/// §15.5.17 + §14.4 handler. `https_only` is enforced by that walk as well.
+#[derive(Debug, Clone)]
+struct Agent {
+    user_agent: Option<String>,
+    timeout_global: Option<Duration>,
+    timeout_connect: Option<Duration>,
+}
+
 fn agent_from(cfg: &HttpConfig) -> Agent {
-    let mut b = Agent::config_builder()
-        // The driver owns redirect semantics (RFC 9110 §15.4 /
-        // §10.2.2 / RFC 3986 §5): the transport layer must hand every
-        // 3xx back unfollowed and unerrored so the hop walk above it
-        // can resolve the Location reference, classify the status,
-        // and apply the configured policy. `cfg.max_redirects` /
-        // `cfg.follow_redirects` etc. are enforced by that walk, not
-        // here.
-        .max_redirects(0)
-        .max_redirects_will_error(false)
-        .https_only(cfg.https_only)
-        // Inspect 4xx/5xx ourselves so we can give RFC 9110 §15.5.17 +
-        // §14.4 treatment to 416 (Range Not Satisfiable). With the
-        // status-as-error default, the response's Content-Range body is
-        // surfaced as an opaque status string and the unsatisfied-range
-        // payload is lost before our handler ever sees it.
-        .http_status_as_error(false);
-    if let Some(ua) = cfg.user_agent.as_deref() {
-        b = b.user_agent(ua);
+    Agent {
+        user_agent: cfg.user_agent.clone(),
+        timeout_global: cfg.timeout_global,
+        timeout_connect: cfg.timeout_connect,
     }
-    b = b
-        .timeout_global(cfg.timeout_global)
-        .timeout_connect(cfg.timeout_connect);
-    b.build().new_agent()
 }
 
 // ---------------------------------------------------------------------------
@@ -540,7 +536,7 @@ fn agent() -> &'static Agent {
 // Driver-owned redirect walk (RFC 9110 §15.4 / §10.2.2, RFC 3986 §5)
 // ---------------------------------------------------------------------------
 
-type WireResponse = ureq::http::Response<ureq::Body>;
+type WireResponse = http::Response<rsurl::BodyReader>;
 
 /// The two request methods this driver ever issues. Both are safe
 /// retrieval methods (RFC 9110 §9.2.1 / §9.3.1–§9.3.2), which makes
@@ -560,15 +556,43 @@ fn send_once(
     method: RequestMethod,
     uri: &str,
     headers: &[(&str, &str)],
-) -> std::result::Result<WireResponse, ureq::Error> {
-    let mut req = match method {
-        RequestMethod::Head => agent.head(uri),
-        RequestMethod::Get => agent.get(uri),
+) -> std::result::Result<WireResponse, String> {
+    let method = match method {
+        RequestMethod::Head => "HEAD",
+        RequestMethod::Get => "GET",
     };
-    for (name, value) in headers {
-        req = req.header(*name, *value);
+    // HTTP/1.1 keeps the body streaming off the socket; rsurl buffers an
+    // HTTP/2 body whole before handing it back. Decoding stays off so the
+    // body bytes ARE the representation bytes (see `Accept-Encoding`
+    // below), and there is no idle read limit: a paused player may leave
+    // a range response unread for a long time.
+    let mut req = rsurl::Request::new(method, uri)
+        .map_err(|e| e.to_string())?
+        .follow_redirects(false)
+        .decompress(false)
+        .http11_only()
+        .read_timeout(None);
+    if let Some(ua) = agent.user_agent.as_deref() {
+        req = req.header("User-Agent", ua);
     }
-    req.call()
+    if let Some(t) = agent.timeout_global {
+        req = req.max_time(t);
+    }
+    if let Some(t) = agent.timeout_connect {
+        req = req.connect_timeout(t);
+    }
+    for (name, value) in headers {
+        req = req.header(name, value);
+    }
+    let body = req.send_reader().map_err(|e| e.to_string())?;
+    let mut resp = http::Response::builder().status(body.status());
+    for (name, value) in &body.head().headers {
+        resp = resp.header(
+            name.as_str(),
+            http::HeaderValue::from_bytes(value.as_bytes()).map_err(|e| e.to_string())?,
+        );
+    }
+    resp.body(body).map_err(|e| e.to_string())
 }
 
 /// RFC 9110 §15.4's split of the followable 3xx classes.
@@ -1348,7 +1372,7 @@ impl HttpSource {
         // The probe response IS the first range response — hand its
         // body to the read path (with span accounting) instead of
         // discarding a perfectly good bytes 0-N transfer.
-        let reader: Box<dyn Read + Send> = Box::new(resp.into_body().into_reader());
+        let reader: Box<dyn Read + Send> = Box::new(resp.into_body());
         Ok(Self {
             uri: request_uri,
             total_len,
@@ -1689,9 +1713,8 @@ impl HttpSource {
             // retrieval").
             span = parsed.last - parsed.first + 1;
         }
-        // ureq 3: Body owns the stream; into_body().into_reader() yields
-        // a `Read` that pulls from the wire as bytes are requested.
-        let mut reader: Box<dyn Read + Send> = Box::new(resp.into_body().into_reader());
+        // The body reader pulls from the wire as bytes are requested.
+        let mut reader: Box<dyn Read + Send> = Box::new(resp.into_body());
         if skip_prefix > 0 {
             // Drain the prefix in 8 KiB chunks rather than allocating
             // a single huge buffer for very large seek offsets.
@@ -3181,7 +3204,7 @@ fn derive_strong_validator(
 /// that cannot even be read as a string cannot name a coding we know
 /// how to leave alone — it is reported as an opaque placeholder so the
 /// caller fails toward rejection, never toward silent acceptance.
-fn non_identity_codings_in(headers: &ureq::http::HeaderMap) -> Vec<String> {
+fn non_identity_codings_in(headers: &http::HeaderMap) -> Vec<String> {
     let mut codings: Vec<String> = Vec::new();
     for v in headers.get_all("content-encoding") {
         match v.to_str() {
@@ -3195,7 +3218,7 @@ fn non_identity_codings_in(headers: &ureq::http::HeaderMap) -> Vec<String> {
 /// Render the RFC 9110 §10.2.3 `Retry-After` hint (if any) of a
 /// non-success response for inclusion in an error message, with
 /// obs-fold normalised prior to interpretation (RFC 7230 §3.2.4).
-fn retry_after_hint_of(headers: &ureq::http::HeaderMap) -> String {
+fn retry_after_hint_of(headers: &http::HeaderMap) -> String {
     let retry_after = headers
         .get("retry-after")
         .and_then(|v| v.to_str().ok())
@@ -3237,7 +3260,7 @@ fn retry_after_hint_of(headers: &ureq::http::HeaderMap) -> String {
 /// origins/proxies).
 fn validator_with_vary_check(
     ctx: &str,
-    headers: &ureq::http::HeaderMap,
+    headers: &http::HeaderMap,
 ) -> Result<Option<StrongValidator>> {
     let etag_raw = headers
         .get("etag")
@@ -4512,7 +4535,7 @@ mod tests {
     #[test]
     fn agent_from_config_succeeds_for_every_redirect_policy() {
         // Just exercise the construction path — failure modes are
-        // panics inside ureq, which would surface here.
+        // panics inside the transport, which would surface here.
         for p in [RedirectAuthPolicy::Never, RedirectAuthPolicy::SameHost] {
             let c = HttpConfig::builder().redirect_auth_policy(p).build();
             let _ = agent_from(&c);
@@ -4723,7 +4746,7 @@ mod tests {
         let (tx, rx) = mpsc::channel::<()>();
         thread::spawn(move || {
             // Accept up to 4 connections so HEAD + GET (and one retry)
-            // all land. ureq may use separate connections.
+            // all land. The transport may use separate connections.
             for _ in 0..4 {
                 let Ok((mut stream, _)) = listener.accept() else {
                     break;

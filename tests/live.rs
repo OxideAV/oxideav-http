@@ -14,8 +14,7 @@ fn live_enabled() -> bool {
         .unwrap_or(false)
 }
 
-const URL: &str =
-    "https://download.blender.org/peach/bigbuckbunny_movies/big_buck_bunny_480p_h264.mov";
+const URL: &str = "https://download.blender.org/durian/trailer/sintel_trailer-480p.mp4";
 
 #[test]
 fn head_reports_length_and_range_support() {
