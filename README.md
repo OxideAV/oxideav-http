@@ -27,6 +27,31 @@ let _r = ctx.sources.open("https://example.com/clip.mp4")?;
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
+## One request, no range needed: `get`
+
+`HttpSource` is for media files: it measures the resource with a
+`HEAD` and refuses a server that does not satisfy byte ranges. What a
+program generates on request — an HLS playlist, a decryption key, a
+signed segment URL — is often served with neither. `get` is one `GET`:
+
+```no_run
+// The whole body; no Range field is sent.
+let playlist = oxideav_http::get("https://example.com/live/master.m3u8", None)?;
+// Where it came from after redirects: the base of its relative URIs.
+println!("{} bytes from {}", playlist.body.len(), playlist.final_uri);
+// A byte range: a 206 held to its Content-Range, or cut out of the 200
+// a server that ignores Range sends. Exactly 740 bytes, or an error.
+let init = oxideav_http::get("https://example.com/live/v.mp4", Some(0..740))?;
+# let _ = init;
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+Redirects follow the configured policy, a body the transport cut short
+is asked for again (`read_retries` times), and a content-coded response
+is refused, as for a source. `get_with` takes a size limit (512 MiB by
+default) and its own `HttpConfig`. `HttpSource::located_uri()` gives
+the same "where it came from" for an opened source.
+
 ## Configuring the agent
 
 To tighten policy (redirect following, hop cap, cross-scheme/cross-host

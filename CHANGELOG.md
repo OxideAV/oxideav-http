@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `get(uri, range)` and `get_with(uri, range, &GetOptions)`: one `GET`
+  for a whole resource or a byte range of it, with no `HEAD` and no
+  demand that the server satisfy byte ranges. A request without a range
+  sends no `Range` field and takes the `200` body; a ranged request
+  takes a `206` (held to its `Content-Range`) or cuts the range out of
+  the `200` a server that ignores `Range` sends. `Fetched::final_uri`
+  is the URI that answered after redirects. For what is generated on
+  request: playlists, decryption keys.
+- `HttpSource::located_uri()`: the URI that answered the open request
+  after every redirect, temporary ones included — the base URI of what
+  the source reads.
+
 ## [0.0.11](https://github.com/OxideAV/oxideav-http/compare/v0.0.10...v0.0.11) - 2026-12-24
 
 ### Other

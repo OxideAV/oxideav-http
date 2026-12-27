@@ -949,6 +949,10 @@ pub struct HttpSource {
     /// enclosed URIs"). Temporary hops (302/303/307) never rewrite it
     /// and are re-walked on every request (§15.4.3 / §15.4.8).
     uri: String,
+    /// URI whose request answered the open, after every redirect
+    /// (temporary ones included): the base URI of the representation
+    /// (RFC 3986 §5.1.3).
+    located: String,
     total_len: u64,
     pos: u64,
     /// Per-source agent. When `None` we use the shared default agent.
@@ -1031,6 +1035,7 @@ impl HttpSource {
         // (301/308) prefix; temporary hops (302/303/307) are re-walked
         // per request, per RFC 9110 §15.4.2/.9 vs §15.4.3/.8.
         let request_uri = head_walk.next_request_uri;
+        let located = head_walk.final_uri;
         let head = head_walk.resp;
 
         let status = head.status();
@@ -1176,6 +1181,7 @@ impl HttpSource {
         let validator = validator_with_vary_check(&format!("HTTP HEAD {uri}"), headers)?;
         Ok(Self {
             uri: request_uri,
+            located,
             total_len,
             pos: 0,
             agent: scoped,
@@ -1230,6 +1236,7 @@ impl HttpSource {
         )
         .map_err(|e| Error::other(e.to_string()))?;
         let request_uri = probe_walk.next_request_uri;
+        let located = probe_walk.final_uri;
         let resp = probe_walk.resp;
         let status = resp.status();
         if status == 416 {
@@ -1252,6 +1259,7 @@ impl HttpSource {
                 // validator is needed.
                 Ok(0) => Ok(Self {
                     uri: request_uri,
+                    located,
                     total_len: 0,
                     pos: 0,
                     agent: scoped,
@@ -1375,6 +1383,7 @@ impl HttpSource {
         let reader: Box<dyn Read + Send> = Box::new(resp.into_body());
         Ok(Self {
             uri: request_uri,
+            located,
             total_len,
             pos: 0,
             agent: scoped,
@@ -1399,6 +1408,16 @@ impl HttpSource {
     /// Temporary redirects (302/303/307) never rewrite it.
     pub fn request_uri(&self) -> &str {
         &self.uri
+    }
+
+    /// The URI that answered the open request, after every redirect,
+    /// temporary ones included. This is the base URI of what the
+    /// source reads (RFC 3986 §5.1.3): what the relative references
+    /// inside it — the segment URIs of a playlist, say — are resolved
+    /// against. Without a redirect it is the URI the source was opened
+    /// with (less its fragment).
+    pub fn located_uri(&self) -> &str {
+        &self.located
     }
 
     fn agent_ref(&self) -> &Agent {
@@ -1740,6 +1759,342 @@ impl HttpSource {
         self.body_remaining = span;
         Ok(())
     }
+}
+
+// ---------------------------------------------------------------------------
+// One-shot GET
+// ---------------------------------------------------------------------------
+
+/// The most bytes [`get`] reads for one resource: 512 MiB.
+pub const DEFAULT_GET_MAX_BYTES: u64 = 512 << 20;
+
+/// What a one-shot [`get`] brought back.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct Fetched {
+    /// The bytes asked for: the whole representation, or exactly the
+    /// byte range.
+    pub body: Vec<u8>,
+    /// The URI that answered, after every redirect: the base URI the
+    /// relative references inside `body` are resolved against
+    /// (RFC 3986 §5.1.3).
+    pub final_uri: String,
+}
+
+/// How a one-shot [`get_with`] behaves.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct GetOptions {
+    /// Refuse a body (or a byte range) larger than this
+    /// ([`DEFAULT_GET_MAX_BYTES`] unless set).
+    pub max_bytes: u64,
+    /// Redirect policy, timeouts, `User-Agent` and retry budget for
+    /// this request; `None` is the process-wide configuration
+    /// ([`install_default_config`]).
+    pub config: Option<HttpConfig>,
+}
+
+impl Default for GetOptions {
+    fn default() -> Self {
+        Self {
+            max_bytes: DEFAULT_GET_MAX_BYTES,
+            config: None,
+        }
+    }
+}
+
+impl GetOptions {
+    /// The defaults: [`DEFAULT_GET_MAX_BYTES`], the process-wide
+    /// configuration.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Refuse a body (or a byte range) larger than `max_bytes`.
+    pub fn with_max_bytes(mut self, max_bytes: u64) -> Self {
+        self.max_bytes = max_bytes;
+        self
+    }
+
+    /// Use `config` for this request instead of the process-wide one.
+    pub fn with_config(mut self, config: HttpConfig) -> Self {
+        self.config = Some(config);
+        self
+    }
+}
+
+/// Fetch a resource with one `GET`: the whole representation, or the
+/// bytes `range` of it.
+///
+/// Unlike [`HttpSource`] there is no `HEAD` and no demand that the
+/// server satisfy byte ranges, so this is the way to read what a
+/// program generates on request — a playlist, a decryption key, a
+/// signed segment URL:
+///
+/// - `range: None` sends no `Range` field and takes the `200` body
+///   whole.
+/// - `range: Some(a..b)` sends `Range: bytes=a-(b-1)`. A `206` is held
+///   to its `Content-Range`; a server that ignores `Range` and answers
+///   `200` with the whole representation (RFC 9110 §14.2 lets it) is
+///   read up to `b` and the range cut out of it. Either way exactly
+///   `b - a` bytes come back, or an error.
+///
+/// Redirects are followed under the same policy as [`HttpSource`], and
+/// [`Fetched::final_uri`] says where the answer came from. A body cut
+/// short by the transport is asked for again, up to
+/// [`HttpConfigBuilder::read_retries`] times. A response with a
+/// content coding is refused, as everywhere in this crate.
+///
+/// ```no_run
+/// let playlist = oxideav_http::get("https://example.com/live/master.m3u8", None)?;
+/// println!("{} bytes from {}", playlist.body.len(), playlist.final_uri);
+/// let init = oxideav_http::get("https://example.com/live/v.mp4", Some(0..740))?;
+/// assert_eq!(init.body.len(), 740);
+/// # Ok::<(), oxideav_core::Error>(())
+/// ```
+pub fn get(uri: &str, range: Option<std::ops::Range<u64>>) -> Result<Fetched> {
+    get_impl(uri, range, DEFAULT_GET_MAX_BYTES, None)
+}
+
+/// [`get`] with a size limit and, optionally, its own [`HttpConfig`].
+pub fn get_with(
+    uri: &str,
+    range: Option<std::ops::Range<u64>>,
+    options: &GetOptions,
+) -> Result<Fetched> {
+    get_impl(uri, range, options.max_bytes, options.config.as_ref())
+}
+
+/// Why one attempt of a one-shot GET failed.
+enum GetFailure {
+    /// The transfer broke off; asking again may succeed (RFC 9110
+    /// §14.2's "partially failed transfers").
+    Truncated(String),
+    /// Anything else: asking again would get the same answer.
+    Fatal(Error),
+}
+
+fn get_impl(
+    uri: &str,
+    range: Option<std::ops::Range<u64>>,
+    max_bytes: u64,
+    cfg: Option<&HttpConfig>,
+) -> Result<Fetched> {
+    if let Some(r) = &range {
+        if r.end < r.start {
+            return Err(Error::invalid(format!(
+                "HTTP GET {uri}: byte range {}..{} ends before it starts",
+                r.start, r.end
+            )));
+        }
+        if r.end - r.start > max_bytes {
+            return Err(Error::resource_exhausted(format!(
+                "HTTP GET {uri}: byte range of {} bytes is larger than the limit of {max_bytes}",
+                r.end - r.start
+            )));
+        }
+    }
+    // An empty range has no `Range` form (`last-pos` may not precede
+    // `first-pos`, RFC 9110 §14.1.2), and there is nothing to fetch.
+    if range.as_ref().is_some_and(|r| r.end == r.start) {
+        return Ok(Fetched {
+            body: Vec::new(),
+            final_uri: uri.to_owned(),
+        });
+    }
+    let scoped: Option<Agent> = cfg.map(agent_from);
+    let knobs: HttpConfig = cfg
+        .cloned()
+        .or_else(|| DEFAULT_CONFIG.get().cloned())
+        .unwrap_or_default();
+    let agent: &Agent = scoped.as_ref().unwrap_or_else(|| agent());
+    let mut attempts: u32 = 0;
+    loop {
+        match get_once(agent, &knobs, uri, range.clone(), max_bytes) {
+            Ok(fetched) => return Ok(fetched),
+            Err(GetFailure::Fatal(e)) => return Err(e),
+            Err(GetFailure::Truncated(_)) if attempts < knobs.read_retries() => attempts += 1,
+            Err(GetFailure::Truncated(why)) => {
+                return Err(Error::other(format!(
+                    "{why} after {attempts} re-request(s) (RFC 9110 §8.6 / §14.2)"
+                )));
+            }
+        }
+    }
+}
+
+fn get_once(
+    agent: &Agent,
+    knobs: &HttpConfig,
+    uri: &str,
+    range: Option<std::ops::Range<u64>>,
+    max_bytes: u64,
+) -> std::result::Result<Fetched, GetFailure> {
+    let fatal = |m: String| GetFailure::Fatal(Error::other(m));
+    let range_field = range
+        .as_ref()
+        .map(|r| format!("bytes={}-{}", r.start, r.end - 1));
+    let label = match &range_field {
+        Some(f) => format!("HTTP GET {uri} {f}"),
+        None => format!("HTTP GET {uri}"),
+    };
+    // `Accept-Encoding: identity` for the reason given in
+    // `HttpSource::open_impl`: the bytes on the wire are to be the
+    // bytes of the representation.
+    let mut hdrs: Vec<(&str, &str)> = vec![("Accept-Encoding", "identity")];
+    if let Some(f) = range_field.as_deref() {
+        hdrs.push(("Range", f));
+    }
+    // Not range-anchored: nothing of this representation was read
+    // before, so whatever the chain ends at — a 303 target included —
+    // is what the caller gets, and `final_uri` names it.
+    let walk = call_with_redirects(agent, RequestMethod::Get, uri, &hdrs, knobs, false, &label)
+        .map_err(|e| fatal(e.to_string()))?;
+    let final_uri = walk.final_uri;
+    let resp = walk.resp;
+    let status = resp.status().as_u16();
+    if status != 200 && !(status == 206 && range.is_some()) {
+        let hint = match status {
+            416 => {
+                let cr = resp
+                    .headers()
+                    .get("content-range")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("none");
+                format!(" (Content-Range: {cr})")
+            }
+            206 => " to a request without a Range field (RFC 9110 §15.3.7)".to_owned(),
+            _ => retry_after_hint_of(resp.headers()),
+        };
+        return Err(fatal(format!("{label}: status {status}{hint}")));
+    }
+    let codings = non_identity_codings_in(resp.headers());
+    if !codings.is_empty() {
+        return Err(GetFailure::Fatal(Error::Unsupported(format!(
+            "{label}: response carries Content-Encoding {codings:?} despite \
+             'Accept-Encoding: identity' (RFC 9110 §12.5.3), which the driver does not decode"
+        ))));
+    }
+    let content_length = resp
+        .headers()
+        .get("content-length")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok());
+    // How many body bytes to pass over, how many to keep, and whether
+    // the body may end before `keep` bytes (only when its length is
+    // not announced and no range bounds it).
+    let (skip, keep, exact) = match (&range, status) {
+        (Some(r), 206) => {
+            let ct = resp
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            if is_multipart_byteranges_content_type(ct) {
+                return Err(fatal(format!(
+                    "{label}: multipart/byteranges to a single-range request \
+                     (RFC 9110 §15.3.7.2 MUST NOT)"
+                )));
+            }
+            let cr = resp
+                .headers()
+                .get("content-range")
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| {
+                    fatal(format!(
+                        "{label}: 206 missing Content-Range (RFC 9110 §15.3.7.1 MUST)"
+                    ))
+                })?;
+            let parsed = parse_byte_content_range(cr)
+                .map_err(|e| fatal(format!("{label}: invalid Content-Range '{cr}': {e}")))?;
+            if parsed.first != r.start {
+                return Err(fatal(format!(
+                    "{label}: Content-Range first-byte-pos {} != requested {}",
+                    parsed.first, r.start
+                )));
+            }
+            // A 206 may cover less than was asked (§15.3.7) — when the
+            // representation ends inside the range, or when the server
+            // chose to send a part. Either way the caller asked for
+            // exactly these bytes and they are not all here.
+            if parsed.last != r.end - 1 {
+                return Err(fatal(format!(
+                    "{label}: Content-Range '{cr}' does not cover the range asked for"
+                )));
+            }
+            let span = r.end - r.start;
+            if let Some(cl) = content_length
+                && cl != span
+            {
+                return Err(fatal(format!(
+                    "{label}: Content-Length {cl} != Content-Range span {span} (RFC 9110 §8.6)"
+                )));
+            }
+            (0, span, true)
+        }
+        // The server ignored `Range` (§14.2 MAY) and is sending the
+        // whole representation: pass over what precedes the range,
+        // keep the range, and hang up on the rest.
+        (Some(r), _) => {
+            if let Some(cl) = content_length
+                && cl < r.end
+            {
+                return Err(fatal(format!(
+                    "{label}: the representation is {cl} bytes, shorter than the range asked for"
+                )));
+            }
+            (r.start, r.end - r.start, true)
+        }
+        (None, _) => match content_length {
+            Some(cl) if cl > max_bytes => {
+                return Err(GetFailure::Fatal(Error::resource_exhausted(format!(
+                    "{label}: Content-Length {cl} is larger than the limit of {max_bytes}"
+                ))));
+            }
+            Some(cl) => (0, cl, true),
+            // Chunked or close-delimited: the framing says where the
+            // body ends. One byte past the limit proves it too large.
+            None => (0, max_bytes.saturating_add(1), false),
+        },
+    };
+    let mut body = resp.into_body();
+    let truncated = |at: u64, via: Option<io::Error>| {
+        let via = via.map(|e| format!(" ({e})")).unwrap_or_default();
+        GetFailure::Truncated(format!("{label}: body truncated at byte {at}{via}"))
+    };
+    let mut passed: u64 = 0;
+    let mut scratch = [0u8; 8 * 1024];
+    while passed < skip {
+        let want = (skip - passed).min(scratch.len() as u64) as usize;
+        match body.read(&mut scratch[..want]) {
+            Ok(0) => return Err(truncated(passed, None)),
+            Ok(n) => passed += n as u64,
+            Err(e) if is_transient_read_error(e.kind()) => return Err(truncated(passed, Some(e))),
+            Err(e) => return Err(fatal(format!("{label}: {e}"))),
+        }
+    }
+    // Grown as the bytes arrive: a length from the network sizes
+    // nothing ahead of them.
+    let mut out = Vec::new();
+    match body.by_ref().take(keep).read_to_end(&mut out) {
+        Ok(_) => {}
+        Err(e) if is_transient_read_error(e.kind()) => {
+            return Err(truncated(skip + out.len() as u64, Some(e)));
+        }
+        Err(e) => return Err(fatal(format!("{label}: {e}"))),
+    }
+    if exact && (out.len() as u64) < keep {
+        return Err(truncated(skip + out.len() as u64, None));
+    }
+    if !exact && out.len() as u64 > max_bytes {
+        return Err(GetFailure::Fatal(Error::resource_exhausted(format!(
+            "{label}: body larger than the limit of {max_bytes}"
+        ))));
+    }
+    Ok(Fetched {
+        body: out,
+        final_uri,
+    })
 }
 
 /// Parsed `Content-Range: bytes <first>-<last>/<complete-or-*>`.
@@ -9515,5 +9870,205 @@ mod tests {
         let log: Vec<String> = rx.try_iter().collect();
         assert_eq!(log.len(), 3, "{log:#?}");
         assert!(log[1].starts_with("HEAD /np "), "{:?}", log[1]);
+    }
+
+    // -- One-shot GET ---------------------------------------------------------
+
+    fn ok_200(body: &[u8]) -> Vec<u8> {
+        let mut v = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        v.extend_from_slice(body);
+        v
+    }
+
+    fn get_opts() -> GetOptions {
+        GetOptions::new().with_config(HttpConfig::default())
+    }
+
+    #[test]
+    fn get_is_one_plain_request() {
+        let (uri, reqs) = spawn_script_server(vec![ok_200(b"#EXTM3U\n")]);
+        let got = get_with(&uri, None, &get_opts()).expect("get");
+        assert_eq!(got.body, b"#EXTM3U\n");
+        assert_eq!(got.final_uri, uri);
+        let log: Vec<String> = reqs.try_iter().collect();
+        assert_eq!(log.len(), 1, "{log:#?}");
+        assert!(log[0].starts_with("GET /x "), "{:?}", log[0]);
+        let head = log[0].to_ascii_lowercase();
+        assert!(!head.contains("\r\nrange:"), "{head:?}");
+        assert!(head.contains("accept-encoding: identity"), "{head:?}");
+    }
+
+    #[test]
+    fn get_reads_a_body_of_unannounced_length() {
+        // What a program writes out as it goes: chunked, and
+        // close-delimited.
+        let chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n\
+            4\r\n#EXT\r\n4\r\nM3U\n\r\n0\r\n\r\n"
+            .to_vec();
+        let (uri, _reqs) = spawn_script_server(vec![chunked]);
+        assert_eq!(
+            get_with(&uri, None, &get_opts()).unwrap().body,
+            b"#EXTM3U\n"
+        );
+        let closed = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nkey-of-16-bytes!".to_vec();
+        let (uri, _reqs) = spawn_script_server(vec![closed]);
+        assert_eq!(
+            get_with(&uri, None, &get_opts()).unwrap().body,
+            b"key-of-16-bytes!"
+        );
+    }
+
+    #[test]
+    fn get_follows_redirects_and_names_where_the_answer_came_from() {
+        let hop = |status: &str, location: &str| {
+            format!("HTTP/1.1 {status}\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .into_bytes()
+        };
+        let (uri, reqs) = spawn_script_server(vec![
+            hop("302 Found", "/cdn/a/master.m3u8?t=1"),
+            hop("307 Temporary Redirect", "../b/master.m3u8"),
+            ok_200(b"#EXTM3U\n"),
+        ]);
+        let got = get_with(&uri, None, &get_opts()).expect("get");
+        assert_eq!(got.body, b"#EXTM3U\n");
+        let origin = uri.strip_suffix("/x").unwrap();
+        assert_eq!(got.final_uri, format!("{origin}/cdn/b/master.m3u8"));
+        let log: Vec<String> = reqs.try_iter().collect();
+        assert_eq!(log.len(), 3, "{log:#?}");
+        assert!(
+            log[1].starts_with("GET /cdn/a/master.m3u8?t=1 "),
+            "{:?}",
+            log[1]
+        );
+        assert!(
+            log[2].starts_with("GET /cdn/b/master.m3u8 "),
+            "{:?}",
+            log[2]
+        );
+    }
+
+    #[test]
+    fn get_range_from_a_server_that_satisfies_it() {
+        let (uri, reqs) = spawn_script_server(vec![make_get_206("bytes 3-6/10", b"3456")]);
+        let got = get_with(&uri, Some(3..7), &get_opts()).expect("get");
+        assert_eq!(got.body, b"3456");
+        let log: Vec<String> = reqs.try_iter().collect();
+        assert_eq!(log.len(), 1, "{log:#?}");
+        assert!(
+            log[0].to_ascii_lowercase().contains("range: bytes=3-6\r\n"),
+            "{:?}",
+            log[0]
+        );
+    }
+
+    #[test]
+    fn get_range_from_a_server_that_ignores_range() {
+        // RFC 9110 §14.2: "A server MAY ignore the Range header
+        // field". The whole representation comes back with a 200; the
+        // range is cut out of it.
+        let (uri, reqs) = spawn_script_server(vec![ok_200(b"0123456789")]);
+        let got = get_with(&uri, Some(3..7), &get_opts()).expect("get");
+        assert_eq!(got.body, b"3456");
+        assert_eq!(reqs.try_iter().count(), 1);
+        // Announced too short for the range: refused before the body.
+        let (uri, _reqs) = spawn_script_server(vec![ok_200(b"01234")]);
+        let err = get_with(&uri, Some(3..7), &get_opts()).unwrap_err();
+        assert!(err.to_string().contains("shorter than the range"), "{err}");
+        // The same with no announced length: found out at its end.
+        let closed = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n01234".to_vec();
+        let cfg = HttpConfig::builder().read_retries(0).build();
+        let (uri, _reqs) = spawn_script_server(vec![closed]);
+        let err = get_with(&uri, Some(3..7), &GetOptions::new().with_config(cfg)).unwrap_err();
+        assert!(err.to_string().contains("truncated at byte 5"), "{err}");
+    }
+
+    #[test]
+    fn get_range_checks_the_content_range() {
+        for (cr, body, needle) in [
+            ("bytes 4-7/10", &b"4567"[..], "first-byte-pos"),
+            ("bytes 3-5/6", &b"345"[..], "does not cover"),
+        ] {
+            let (uri, _reqs) = spawn_script_server(vec![make_get_206(cr, body)]);
+            let err = get_with(&uri, Some(3..7), &get_opts()).unwrap_err();
+            assert!(err.to_string().contains(needle), "{cr}: {err}");
+        }
+        let (uri, _reqs) = spawn_script_server(vec![
+            b"HTTP/1.1 206 Partial Content\r\nContent-Length: 4\r\nConnection: close\r\n\r\n3456"
+                .to_vec(),
+        ]);
+        let err = get_with(&uri, Some(3..7), &get_opts()).unwrap_err();
+        assert!(err.to_string().contains("missing Content-Range"), "{err}");
+        // A 206 nobody asked for.
+        let (uri, _reqs) = spawn_script_server(vec![make_get_206("bytes 0-3/10", b"0123")]);
+        let err = get_with(&uri, None, &get_opts()).unwrap_err();
+        assert!(err.to_string().contains("status 206"), "{err}");
+    }
+
+    #[test]
+    fn get_empty_and_backward_ranges() {
+        // Nothing to ask for: no request is made (nothing listens here).
+        let got = get_with("http://127.0.0.1:9/x", Some(5..5), &get_opts()).expect("empty");
+        assert!(got.body.is_empty());
+        let (start, end) = (7u64, 3u64);
+        let err = get_with("http://127.0.0.1:9/x", Some(start..end), &get_opts()).unwrap_err();
+        assert!(matches!(err, Error::InvalidData(_)), "{err}");
+    }
+
+    #[test]
+    fn get_asks_again_after_a_truncated_body() {
+        let short =
+            b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\n01234".to_vec();
+        let (uri, reqs) = spawn_script_server(vec![short.clone(), ok_200(b"0123456789")]);
+        let got = get_with(&uri, None, &get_opts()).expect("get");
+        assert_eq!(got.body, b"0123456789");
+        assert_eq!(reqs.try_iter().count(), 2);
+        // With no retry left the truncation is the error.
+        let cfg = HttpConfig::builder().read_retries(0).build();
+        let (uri, reqs) = spawn_script_server(vec![short, ok_200(b"0123456789")]);
+        let err = get_with(&uri, None, &GetOptions::new().with_config(cfg)).unwrap_err();
+        assert!(err.to_string().contains("truncated at byte 5"), "{err}");
+        assert_eq!(reqs.try_iter().count(), 1);
+    }
+
+    #[test]
+    fn get_refuses_what_is_too_large_or_not_there() {
+        let opts = get_opts().with_max_bytes(4);
+        let (uri, _reqs) = spawn_script_server(vec![ok_200(b"0123456789")]);
+        let err = get_with(&uri, None, &opts).unwrap_err();
+        assert!(matches!(err, Error::ResourceExhausted(_)), "{err}");
+        let closed = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n0123456789".to_vec();
+        let (uri, _reqs) = spawn_script_server(vec![closed]);
+        let err = get_with(&uri, None, &opts).unwrap_err();
+        assert!(matches!(err, Error::ResourceExhausted(_)), "{err}");
+        let err = get_with("http://127.0.0.1:9/x", Some(0..5), &opts).unwrap_err();
+        assert!(matches!(err, Error::ResourceExhausted(_)), "{err}");
+        // Exactly the limit is fine.
+        let (uri, _reqs) = spawn_script_server(vec![ok_200(b"0123")]);
+        assert_eq!(get_with(&uri, None, &opts).unwrap().body, b"0123");
+
+        let missing = b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let (uri, _reqs) = spawn_script_server(vec![missing.to_vec()]);
+        let err = get_with(&uri, None, &get_opts()).unwrap_err();
+        assert!(err.to_string().contains("status 404"), "{err}");
+        let coded = b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 2\r\nConnection: close\r\n\r\nxx";
+        let (uri, _reqs) = spawn_script_server(vec![coded.to_vec()]);
+        let err = get_with(&uri, None, &get_opts()).unwrap_err();
+        assert!(matches!(err, Error::Unsupported(_)), "{err}");
+    }
+
+    #[test]
+    fn source_names_where_a_temporary_redirect_led() {
+        let hop = b"HTTP/1.1 302 Found\r\nLocation: /elsewhere/v.mp4\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let (uri, _reqs) = spawn_script_server(vec![hop.to_vec(), HEAD_10B_BYTES.to_vec()]);
+        let src = HttpSource::open_with_config(&uri, &HttpConfig::default()).expect("open");
+        // Range requests keep asking the URI that redirected …
+        assert_eq!(src.request_uri(), uri);
+        // … while what is read came from the other one.
+        let origin = uri.strip_suffix("/x").unwrap();
+        assert_eq!(src.located_uri(), format!("{origin}/elsewhere/v.mp4"));
     }
 }
