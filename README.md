@@ -14,7 +14,7 @@ Part of the [oxideav](https://github.com/OxideAV/oxideav-workspace) framework â€
 
 ```toml
 [dependencies]
-oxideav-core = "0.1"
+oxideav-core = "0.3"
 oxideav-source = "0.1"
 oxideav-http = "0.0"
 ```
